@@ -274,7 +274,11 @@
         <div class="card">
             <div class="card-title">🔍 Пошук інформації (REST / WebSocket Pipeline)</div>
             <div class="row">
-                <input type="text" id="queryInput" placeholder="Введіть пошуковий запит (наприклад, operating system, concurrency)...">
+                <input type="text" id="queryInput" placeholder="Введіть пошуковий запит (наприклад, operating system, concurrency)..." onkeydown="if(event.key==='Enter') executeSearch()">
+                <select id="searchModeSelect" style="padding: 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px;">
+                    <option value="ws">WebSocket + LLM</option>
+                    <option value="rest">REST (Keyword)</option>
+                </select>
                 <button onclick="executeSearch()">Знайти</button>
             </div>
 
@@ -284,6 +288,8 @@
                 <div class="stage-pill" id="stageSearch">2. Inverted Index Lookup</div>
                 <div class="stage-pill" id="stageDone">3. Done</div>
             </div>
+
+            <div id="expandedTermsBox" style="display: none; background: var(--purple-bg); color: var(--purple); border: 1px solid #d8b4fe; border-radius: 8px; padding: 10px 14px; font-size: 12px; margin-bottom: 12px;"></div>
 
             <div id="resultsList" class="results-container">
                 <div style="text-align: center; color: var(--text-muted); font-size: 13px; padding: 20px;">
@@ -354,56 +360,107 @@
             }
         }
 
-        // Execute Search
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text || '';
+            return div.innerHTML;
+        }
+
+        function renderSearchResults(results, timeMs) {
+            const resultsList = document.getElementById('resultsList');
+            if (!results || results.length === 0) {
+                resultsList.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 14px;">Нічого не знайдено за запитом.</div>';
+                return;
+            }
+
+            let html = `<div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Знайдено ${results.length} результатів (${timeMs} ms)</div>`;
+            results.forEach(r => {
+                html += `
+                    <div class="result-item">
+                        <div class="result-header">
+                            <span class="result-title">${escapeHtml(r.doc_id)}</span>
+                            <span class="result-score">BM25 Score: ${r.score}</span>
+                        </div>
+                        <div class="result-snippet">${escapeHtml(r.snippet)}...</div>
+                    </div>
+                `;
+            });
+            resultsList.innerHTML = html;
+        }
+
+        // Execute Search (WebSocket live pipeline or REST keyword)
         async function executeSearch() {
             const query = document.getElementById('queryInput').value.trim();
             if (!query) return;
 
+            const mode = document.getElementById('searchModeSelect').value;
             const stageExpansion = document.getElementById('stageExpansion');
             const stageSearch = document.getElementById('stageSearch');
             const stageDone = document.getElementById('stageDone');
+            const expandedBox = document.getElementById('expandedTermsBox');
             const resultsList = document.getElementById('resultsList');
 
+            expandedBox.style.display = 'none';
+            expandedBox.innerHTML = '';
+            resultsList.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 14px;">Виконання пошуку...</div>';
+
+            if (mode === 'rest') {
+                stageExpansion.className = 'stage-pill';
+                stageSearch.className = 'stage-pill active';
+                stageDone.className = 'stage-pill';
+                try {
+                    const res = await fetch('/api/search', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({query, mode: 'keyword'})
+                    });
+                    const data = await res.json();
+                    stageSearch.className = 'stage-pill done';
+                    stageDone.className = 'stage-pill done';
+                    renderSearchResults(data.results, data.time_ms);
+                } catch (err) {
+                    resultsList.innerHTML = `<div style="color: #dc2626; padding: 14px;">Помилка пошуку: ${escapeHtml(err.message)}</div>`;
+                }
+                return;
+            }
+
+            // Live WebSocket /ws/search pipeline
             stageExpansion.className = 'stage-pill active';
             stageSearch.className = 'stage-pill';
             stageDone.className = 'stage-pill';
 
-            setTimeout(() => {
-                stageExpansion.className = 'stage-pill done';
-                stageSearch.className = 'stage-pill active';
-            }, 100);
+            const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const ws = new WebSocket(`${wsProto}//${location.host}/ws/search`);
 
-            try {
-                const res = await fetch('/api/search', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({query, mode: 'keyword'})
-                });
-                const data = await res.json();
+            ws.onopen = () => {
+                ws.send(JSON.stringify({query}));
+            };
 
-                stageSearch.className = 'stage-pill done';
-                stageDone.className = 'stage-pill done';
-
-                if (!data.results || data.results.length === 0) {
-                    resultsList.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 14px;">Нічого не знайдено за запитом.</div>';
-                    return;
+            ws.onmessage = (event) => {
+                const msg = JSON.parse(event.data);
+                if (msg.stage === 'query_expansion') {
+                    stageExpansion.className = 'stage-pill done';
+                    stageSearch.className = 'stage-pill active';
+                    const terms = msg.data?.expanded_terms || [];
+                    expandedBox.style.display = 'block';
+                    expandedBox.innerHTML = terms.length > 0
+                        ? `<strong>Розширення запиту (Ollama):</strong> ${terms.map(t => escapeHtml(t)).join(', ')}`
+                        : `<strong>Розширення запиту (Ollama):</strong> без додаткових синонімів`;
+                } else if (msg.stage === 'keyword_search') {
+                    stageSearch.className = 'stage-pill done';
+                    renderSearchResults(msg.data?.results, msg.data?.time_ms ?? 0);
+                } else if (msg.stage === 'done') {
+                    stageDone.className = 'stage-pill done';
+                    ws.close();
+                } else if (msg.stage === 'error') {
+                    resultsList.innerHTML = `<div style="color: #dc2626; padding: 14px;">Помилка: ${escapeHtml(msg.data?.message)}</div>`;
+                    ws.close();
                 }
+            };
 
-                resultsList.innerHTML = `<div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Знайдено ${data.results.length} результатів (${data.time_ms} ms)</div>`;
-                data.results.forEach(r => {
-                    resultsList.innerHTML += `
-                        <div class="result-item">
-                            <div class="result-header">
-                                <span class="result-title">${r.doc_id}</span>
-                                <span class="result-score">BM25 Score: ${r.score}</span>
-                            </div>
-                            <div class="result-snippet">${r.snippet}...</div>
-                        </div>
-                    `;
-                });
-            } catch (err) {
-                alert('Помилка пошуку: ' + err.message);
-            }
+            ws.onerror = () => {
+                resultsList.innerHTML = '<div style="color: #dc2626; padding: 14px;">Помилка WebSocket з\'єднання.</div>';
+            };
         }
 
         // On load
