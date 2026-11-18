@@ -1,21 +1,3 @@
-#include <iostream>
-#include <string>
-#include <vector>
-#include <unordered_map>
-#include <map>
-#include <queue>
-#include <thread>
-#include <mutex>
-#include <shared_mutex>
-#include <condition_variable>
-#include <atomic>
-#include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
-#include <algorithm>
-#include <cmath>
-
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -25,372 +7,77 @@
 #include "httplib.h"
 #include "json.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+#include "concurrency/thread_pool.hpp"
+#include "ds/dynamic_array.hpp"
+#include "index/inverted_index.hpp"
+#include "index/tokenizer.hpp"
+#include "llm/ollama_client.hpp"
+#include "search/bm25_scorer.hpp"
+
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
+namespace {
 
-template <typename T>
-class ConcurrentQueue {
-private:
-    std::queue<T> queue_;
-    mutable std::mutex mutex_;
-    std::condition_variable cvNotEmpty_;
-    bool stopped_ = false;
-
-public:
-    void push(T item) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            queue_.push(std::move(item));
-        }
-        cvNotEmpty_.notify_one();
-    }
-
-    bool pop(T& out) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cvNotEmpty_.wait(lock, [this]() { return !queue_.empty() || stopped_; });
-        if (queue_.empty() && stopped_) {
-            return false;
-        }
-        out = std::move(queue_.front());
-        queue_.pop();
-        return true;
-    }
-
-    void stop() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopped_ = true;
-        }
-        cvNotEmpty_.notify_all();
-    }
-
-    void reset() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stopped_ = false;
-        while (!queue_.empty()) queue_.pop();
-    }
-
-    size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return queue_.size();
-    }
-};
-
-class ThreadPool {
-private:
-    std::vector<std::thread> workers_;
-    ConcurrentQueue<std::function<void()>> taskQueue_;
-    std::atomic<bool> stopFlag_{false};
-    std::atomic<size_t> activeTasks_{0};
-    std::mutex waitMutex_;
-    std::condition_variable cvWait_;
-
-public:
-    ThreadPool(size_t threads = std::thread::hardware_concurrency()) {
-        resize(threads);
-    }
-
-    ~ThreadPool() {
-        shutdown();
-    }
-
-    void submit(std::function<void()> task) {
-        activeTasks_++;
-        taskQueue_.push([this, task = std::move(task)]() {
-            try {
-                task();
-            } catch (...) {}
-            size_t remaining = --activeTasks_;
-            if (remaining == 0) {
-                std::lock_guard<std::mutex> lock(waitMutex_);
-                cvWait_.notify_all();
-            }
+json resultsToJson(const ds::DynamicArray<search::SearchResultItem>& results) {
+    json arr = json::array();
+    for (size_t i = 0; i < results.size(); ++i) {
+        arr.push_back({
+            {"doc_id", results[i].docId},
+            {"score", std::round(results[i].score * 1000.0) / 1000.0},
+            {"snippet", results[i].snippet}
         });
     }
+    return arr;
+}
 
-    void waitAll() {
-        std::unique_lock<std::mutex> lock(waitMutex_);
-        cvWait_.wait(lock, [this]() { return activeTasks_ == 0; });
+ds::DynamicArray<std::string> collectDatasetFiles(const std::string& datasetPath) {
+    ds::DynamicArray<std::string> files;
+    if (!fs::exists(datasetPath)) {
+        return files;
     }
-
-    void resize(size_t threads) {
-        shutdown();
-        taskQueue_.reset();
-        stopFlag_ = false;
-        if (threads == 0) threads = 1;
-        for (size_t i = 0; i < threads; ++i) {
-            workers_.emplace_back([this]() {
-                std::function<void()> task;
-                while (taskQueue_.pop(task)) {
-                    task();
-                }
-            });
+    for (const auto& entry : fs::recursive_directory_iterator(datasetPath)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".txt") {
+            files.push_back(entry.path().string());
         }
     }
+    return files;
+}
 
-    void shutdown() {
-        stopFlag_ = true;
-        taskQueue_.stop();
-        for (std::thread& worker : workers_) {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
-        workers_.clear();
-    }
-};
+std::string getEnvOrDefault(const char* key, const std::string& fallback) {
+    const char* val = std::getenv(key);
+    return (val && *val) ? std::string(val) : fallback;
+}
 
+} // namespace
 
-struct Posting {
-    uint32_t docId;
-    uint32_t termFreq;
-    std::vector<uint32_t> positions;
-};
+int main() {
+    const int port = std::stoi(getEnvOrDefault("PORT", "8080"));
+    const std::string ollamaHost = getEnvOrDefault("OLLAMA_HOST", "http://ollama:11434");
+    const std::string ollamaModel = getEnvOrDefault("OLLAMA_MODEL", "llama3.2:1b");
+    const std::string datasetPath = getEnvOrDefault("DATASET_PATH", "./data/dataset");
 
-struct DocumentRecord {
-    uint32_t id;
-    std::string filename;
-    std::string path;
-    size_t totalWords = 0;
-    std::string snippetPreview;
-};
-
-class IndexShard {
-private:
-    mutable std::shared_mutex rwMutex_;
-    std::map<std::string, std::vector<Posting>> indexMap_;
-
-public:
-    void addPosting(const std::string& term, uint32_t docId, uint32_t position) {
-        std::unique_lock<std::shared_mutex> lock(rwMutex_);
-        auto& postings = indexMap_[term];
-        if (!postings.empty() && postings.back().docId == docId) {
-            postings.back().termFreq++;
-            postings.back().positions.push_back(position);
-        } else {
-            postings.push_back({docId, 1, {position}});
-        }
-    }
-
-    std::vector<Posting> getPostings(const std::string& term) const {
-        std::shared_lock<std::shared_mutex> lock(rwMutex_);
-        auto it = indexMap_.find(term);
-        if (it != indexMap_.end()) {
-            return it->second;
-        }
-        return {};
-    }
-
-    size_t getTermCount() const {
-        std::shared_lock<std::shared_mutex> lock(rwMutex_);
-        return indexMap_.size();
-    }
-
-    void clear() {
-        std::unique_lock<std::shared_mutex> lock(rwMutex_);
-        indexMap_.clear();
-    }
-};
-
-class ThreadSafeInvertedIndex {
-public:
-    static constexpr size_t NUM_SHARDS = 128;
-
-private:
-    std::vector<IndexShard> shards_{NUM_SHARDS};
-    mutable std::shared_mutex docRegistryMutex_;
-    std::vector<DocumentRecord> documents_;
-    std::atomic<size_t> totalIndexedTokens_{0};
-
-    size_t getShardIndex(const std::string& term) const {
-        std::hash<std::string> hasher;
-        return hasher(term) % NUM_SHARDS;
-    }
-
-public:
-    void clear() {
-        for (auto& shard : shards_) {
-            shard.clear();
-        }
-        std::unique_lock<std::shared_mutex> lock(docRegistryMutex_);
-        documents_.clear();
-        totalIndexedTokens_ = 0;
-    }
-
-    uint32_t registerDocument(const std::string& filename, const std::string& path, size_t totalWords, const std::string& snippet) {
-        std::unique_lock<std::shared_mutex> lock(docRegistryMutex_);
-        uint32_t docId = static_cast<uint32_t>(documents_.size());
-        documents_.push_back({docId, filename, path, totalWords, snippet});
-        totalIndexedTokens_ += totalWords;
-        return docId;
-    }
-
-    void insertPosting(const std::string& term, uint32_t docId, uint32_t position) {
-        size_t shard = getShardIndex(term);
-        shards_[shard].addPosting(term, docId, position);
-    }
-
-    std::vector<Posting> lookupTerm(const std::string& term) const {
-        size_t shard = getShardIndex(term);
-        return shards_[shard].getPostings(term);
-    }
-
-    DocumentRecord getDocument(uint32_t docId) const {
-        std::shared_lock<std::shared_mutex> lock(docRegistryMutex_);
-        if (docId < documents_.size()) {
-            return documents_[docId];
-        }
-        return {};
-    }
-
-    size_t getDocumentCount() const {
-        std::shared_lock<std::shared_mutex> lock(docRegistryMutex_);
-        return documents_.size();
-    }
-
-    size_t getTotalTokens() const {
-        return totalIndexedTokens_.load();
-    }
-
-    size_t getTotalUniqueTerms() const {
-        size_t count = 0;
-        for (const auto& shard : shards_) {
-            count += shard.getTermCount();
-        }
-        return count;
-    }
-};
-
-
-class TextTokenizer {
-public:
-    static std::vector<std::string> tokenize(const std::string& text) {
-        std::vector<std::string> tokens;
-        std::string current;
-        for (char c : text) {
-            if (std::isalnum(static_cast<unsigned char>(c))) {
-                current += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            } else if (!current.empty()) {
-                if (current.length() >= 2) {
-                    tokens.push_back(current);
-                }
-                current.clear();
-            }
-        }
-        if (current.length() >= 2) {
-            tokens.push_back(current);
-        }
-        return tokens;
-    }
-};
-
-
-struct SearchResultItem {
-    std::string docId;
-    double score;
-    std::string snippet;
-};
-
-class BM25Scorer {
-public:
-    static std::vector<SearchResultItem> rank(
-        const ThreadSafeInvertedIndex& index,
-        const std::vector<std::string>& queryTerms,
-        size_t topK = 10
-    ) {
-        size_t totalDocs = index.getDocumentCount();
-        if (totalDocs == 0 || queryTerms.empty()) return {};
-
-        double avgDocLength = static_cast<double>(index.getTotalTokens()) / totalDocs;
-        if (avgDocLength <= 0.0) avgDocLength = 1.0;
-
-        constexpr double k1 = 1.2;
-        constexpr double b = 0.75;
-
-        std::unordered_map<uint32_t, double> docScores;
-
-        for (const auto& term : queryTerms) {
-            auto postings = index.lookupTerm(term);
-            size_t docFreq = postings.size();
-            if (docFreq == 0) continue;
-
-            double idf = std::log(1.0 + (totalDocs - docFreq + 0.5) / (docFreq + 0.5));
-            if (idf < 0) idf = 0.01;
-
-            for (const auto& posting : postings) {
-                auto doc = index.getDocument(posting.docId);
-                double docLen = static_cast<double>(doc.totalWords);
-                double tf = static_cast<double>(posting.termFreq);
-
-                double termScore = idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (docLen / avgDocLength)));
-                docScores[posting.docId] += termScore;
-            }
-        }
-
-        std::vector<std::pair<uint32_t, double>> scoreList(docScores.begin(), docScores.end());
-        std::sort(scoreList.begin(), scoreList.end(), [](const auto& a, const auto& b) {
-            return a.second > b.second;
-        });
-
-        std::vector<SearchResultItem> results;
-        for (size_t i = 0; i < std::min(topK, scoreList.size()); ++i) {
-            auto doc = index.getDocument(scoreList[i].first);
-            results.push_back({doc.filename, scoreList[i].second, doc.snippetPreview});
-        }
-        return results;
-    }
-};
-
-
-class OllamaClient {
-private:
-    std::string hostUrl_;
-
-public:
-    OllamaClient(std::string hostUrl = "http://ollama:11434") : hostUrl_(std::move(hostUrl)) {}
-
-    bool checkHealth() {
-        try {
-            std::string host = hostUrl_;
-            if (host.rfind("http://", 0) == 0) {
-                host = host.substr(7);
-            }
-            size_t colonPos = host.find(':');
-            std::string ip = (colonPos != std::string::npos) ? host.substr(0, colonPos) : host;
-            int port = (colonPos != std::string::npos) ? std::stoi(host.substr(colonPos + 1)) : 11434;
-
-            httplib::Client cli(ip, port);
-            cli.set_connection_timeout(1, 0); // 1 sec
-            auto res = cli.Get("/api/tags");
-            return (res && res->status == 200);
-        } catch (...) {
-            return false;
-        }
-    }
-};
-
-
-int main(int argc, char** argv) {
-    const char* envPort = std::getenv("PORT");
-    int port = envPort ? std::stoi(envPort) : 8080;
-
-    const char* envOllama = std::getenv("OLLAMA_HOST");
-    std::string ollamaHost = envOllama ? envOllama : "http://ollama:11434";
-
-    const char* envDataset = std::getenv("DATASET_PATH");
-    std::string datasetPath = envDataset ? envDataset : "./data/dataset";
-
-    ThreadSafeInvertedIndex invertedIndex;
-    ThreadPool threadPool;
-    OllamaClient ollama(ollamaHost);
+    idx::ThreadSafeInvertedIndex invertedIndex;
+    concurrency::ThreadPool threadPool(4);
+    llm::OllamaClient ollama(ollamaHost, ollamaModel);
 
     std::atomic<size_t> lastBuildTimeMs{0};
-    std::atomic<size_t> lastThreadsUsed{1};
+    std::atomic<size_t> lastThreadsUsed{4};
 
     httplib::Server svr;
 
-    // 1. GET /api/health (Mandatory criterion for 1st Attestation)
+    // 1. GET /api/health
     svr.Get("/api/health", [&](const httplib::Request&, httplib::Response& res) {
         bool ollamaAlive = ollama.checkHealth();
         json response = {
@@ -420,47 +107,42 @@ int main(int argc, char** argv) {
         try {
             if (!req.body.empty()) {
                 auto parsed = json::parse(req.body);
-                if (parsed.contains("threads")) {
-                    threads = parsed["threads"].get<size_t>();
+                if (parsed.contains("threads") && parsed["threads"].is_number_integer()) {
+                    long long val = parsed["threads"].get<long long>();
+                    threads = (val > 0) ? static_cast<size_t>(val) : 1;
                 }
             }
-        } catch (...) {}
+        } catch (...) {
+            res.status = 400;
+            res.set_content(R"({"error": "Invalid JSON payload"})", "application/json");
+            return;
+        }
 
-        if (threads == 0) threads = 1;
-        lastThreadsUsed = threads;
-
+        lastThreadsUsed.store(threads);
         auto startTime = std::chrono::high_resolution_clock::now();
+
         invertedIndex.clear();
         threadPool.resize(threads);
 
-        // Scan files in dataset directory
-        std::vector<std::string> filePaths;
-        if (fs::exists(datasetPath)) {
-            for (const auto& entry : fs::recursive_directory_iterator(datasetPath)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".txt") {
-                    filePaths.push_back(entry.path().string());
-                }
-            }
-        }
+        ds::DynamicArray<std::string> filePaths = collectDatasetFiles(datasetPath);
+        const size_t totalFiles = filePaths.size();
+        const size_t targetTasks = threads * 8;
+        const size_t chunkSize = std::max<size_t>(1, totalFiles / std::max<size_t>(1, targetTasks));
 
-        // Parallel indexing via ThreadPool
-        for (const auto& filePath : filePaths) {
-            threadPool.submit([&invertedIndex, filePath]() {
-                std::ifstream f(filePath);
-                if (!f.is_open()) return;
+        for (size_t start = 0; start < totalFiles; start += chunkSize) {
+            size_t end = std::min(totalFiles, start + chunkSize);
+            threadPool.submit([&invertedIndex, &filePaths, start, end]() {
+                for (size_t idx = start; idx < end; ++idx) {
+                    const std::string& filePath = filePaths[idx];
+                    std::ifstream f(filePath, std::ios::binary);
+                    if (!f.is_open()) continue;
 
-                std::stringstream buffer;
-                buffer << f.rdbuf();
-                std::string content = buffer.str();
+                    std::ostringstream buffer;
+                    buffer << f.rdbuf();
+                    std::string content = buffer.str();
+                    std::string filename = fs::path(filePath).filename().string();
 
-                std::string snippet = content.substr(0, std::min(content.length(), size_t(160)));
-                std::string filename = fs::path(filePath).filename().string();
-
-                auto tokens = TextTokenizer::tokenize(content);
-                uint32_t docId = invertedIndex.registerDocument(filename, filePath, tokens.size(), snippet);
-
-                for (uint32_t pos = 0; pos < tokens.size(); ++pos) {
-                    invertedIndex.insertPosting(tokens[pos], docId, pos);
+                    invertedIndex.indexDocumentContent(filename, filePath, content);
                 }
             });
         }
@@ -468,8 +150,10 @@ int main(int argc, char** argv) {
         threadPool.waitAll();
 
         auto endTime = std::chrono::high_resolution_clock::now();
-        size_t durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
-        lastBuildTimeMs = durationMs;
+        size_t durationMs = static_cast<size_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count()
+        );
+        lastBuildTimeMs.store(durationMs);
 
         json response = {
             {"status", "ok"},
@@ -487,35 +171,115 @@ int main(int argc, char** argv) {
 
         try {
             auto parsed = json::parse(req.body);
-            if (parsed.contains("query")) queryText = parsed["query"].get<std::string>();
-            if (parsed.contains("mode")) mode = parsed["mode"].get<std::string>();
+            if (!parsed.contains("query") || !parsed["query"].is_string()) {
+                res.status = 400;
+                res.set_content(R"({"error": "Field 'query' (string) is required"})", "application/json");
+                return;
+            }
+            queryText = parsed["query"].get<std::string>();
+            if (parsed.contains("mode") && parsed["mode"].is_string()) {
+                mode = parsed["mode"].get<std::string>();
+            }
         } catch (...) {
             res.status = 400;
-            res.set_content(R"({"error": "Invalid JSON"})", "application/json");
+            res.set_content(R"({"error": "Invalid JSON payload"})", "application/json");
             return;
         }
 
         auto startTime = std::chrono::high_resolution_clock::now();
-        auto queryTerms = TextTokenizer::tokenize(queryText);
-        auto searchResults = BM25Scorer::rank(invertedIndex, queryTerms, 10);
-        auto endTime = std::chrono::high_resolution_clock::now();
-        size_t durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
+        ds::DynamicArray<std::string> queryTerms = idx::TextTokenizer::tokenize(queryText);
 
-        json resultsArr = json::array();
-        for (const auto& r : searchResults) {
-            resultsArr.push_back({
-                {"doc_id", r.docId},
-                {"score", std::round(r.score * 1000.0) / 1000.0},
-                {"snippet", r.snippet}
-            });
+        if (mode == "expanded") {
+            ds::DynamicArray<std::string> expanded = ollama.expandQuery(queryText);
+            for (size_t i = 0; i < expanded.size(); ++i) {
+                queryTerms.push_back(expanded[i]);
+            }
         }
 
+        auto searchResults = search::BM25Scorer::rank(invertedIndex, queryTerms, 10);
+        auto endTime = std::chrono::high_resolution_clock::now();
+        size_t durationMs = static_cast<size_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count()
+        );
+
         json response = {
-            {"results", resultsArr},
+            {"results", resultsToJson(searchResults)},
             {"time_ms", durationMs}
         };
         res.set_content(response.dump(), "application/json");
         res.status = 200;
+    });
+
+    // 5. WebSocket /ws/search (3-stage streaming pipeline: query_expansion -> keyword_search -> done)
+    svr.WebSocket("/ws/search", [&](const httplib::Request&, httplib::ws::WebSocket& ws) {
+        std::string msg;
+        while (true) {
+            auto readRes = ws.read(msg);
+            if (readRes == httplib::ws::Fail) {
+                break;
+            }
+            if (readRes == httplib::ws::Timeout) {
+                continue;
+            }
+
+            std::string queryText;
+            try {
+                auto parsed = json::parse(msg);
+                if (!parsed.contains("query") || !parsed["query"].is_string()) {
+                    ws.send(json({{"stage", "error"}, {"data", {{"message", "Missing string field 'query'"}}}}).dump());
+                    ws.send(json({{"stage", "done"}}).dump());
+                    continue;
+                }
+                queryText = parsed["query"].get<std::string>();
+            } catch (...) {
+                ws.send(json({{"stage", "error"}, {"data", {{"message", "Invalid JSON message"}}}}).dump());
+                ws.send(json({{"stage", "done"}}).dump());
+                continue;
+            }
+
+            // Stage 1: LLM Query Expansion via Ollama
+            ds::DynamicArray<std::string> expandedTerms = ollama.expandQuery(queryText);
+            json expandedJson = json::array();
+            for (size_t i = 0; i < expandedTerms.size(); ++i) {
+                expandedJson.push_back(expandedTerms[i]);
+            }
+
+            json stage1 = {
+                {"stage", "query_expansion"},
+                {"data", {
+                    {"original", queryText},
+                    {"expanded_terms", expandedJson}
+                }}
+            };
+            if (!ws.send(stage1.dump())) break;
+
+            // Stage 2: Parallel Inverted Index Lookup & BM25 Ranking
+            auto searchStart = std::chrono::high_resolution_clock::now();
+            ds::DynamicArray<std::string> allTerms = idx::TextTokenizer::tokenize(queryText);
+            for (size_t i = 0; i < expandedTerms.size(); ++i) {
+                allTerms.push_back(expandedTerms[i]);
+            }
+            auto searchResults = search::BM25Scorer::rank(invertedIndex, allTerms, 10);
+            auto searchEnd = std::chrono::high_resolution_clock::now();
+            size_t searchMs = static_cast<size_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(searchEnd - searchStart).count()
+            );
+
+            json stage2 = {
+                {"stage", "keyword_search"},
+                {"data", {
+                    {"results", resultsToJson(searchResults)},
+                    {"time_ms", searchMs}
+                }}
+            };
+            if (!ws.send(stage2.dump())) break;
+
+            // Stage 3: Done
+            json stage3 = {
+                {"stage", "done"}
+            };
+            if (!ws.send(stage3.dump())) break;
+        }
     });
 
     // Static Web UI mount
@@ -524,8 +288,9 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "========================================================\n";
-    std::cout << " Listening on http://0.0.0.0:" << port << "\n";
-    std::cout << " Ollama host: " << ollamaHost << "\n";
+    std::cout << " Parallel Computing Search Engine Backend (KPI PO 2026)\n";
+    std::cout << " Listening on http://0.0.0.0:" << port << " (REST + WS)\n";
+    std::cout << " Ollama host: " << ollamaHost << " (model: " << ollamaModel << ")\n";
     std::cout << " Dataset dir: " << datasetPath << "\n";
     std::cout << "========================================================\n";
 
