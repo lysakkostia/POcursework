@@ -1,0 +1,1 @@
+Reader-writer locks such as std::shared_mutex allow multiple concurrent readers to query a sharded hash table simultaneously while granting exclusive access only to writers modifying a specific shard.

@@ -1,0 +1,1 @@
+Amdahl law defines the theoretical maximum speedup of a parallel algorithm based on the fraction of the workload that remains strictly sequential versus the portion that can run in parallel.

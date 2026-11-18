@@ -1,0 +1,1 @@
+A deadlock is a state where two or more threads are blocked forever, each waiting for a mutex or resource held by another thread in the cycle. Consistent lock ordering prevents deadlocks.

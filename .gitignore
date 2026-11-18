@@ -3,8 +3,10 @@
 *.o
 *.obj
 search_server
+search
 build/
 bin/
+tests_bin/
 
 # IDE files
 .vscode/
@@ -17,3 +19,10 @@ bin/
 ollama_data/
 ollama_models/
 *.log
+
+# Large local dataset corpus (keep only tracked sample docs for fresh clone)
+data/dataset/*
+!data/dataset/doc1.txt
+!data/dataset/doc2.txt
+!data/dataset/doc3.txt
+!data/dataset/sample_*.txt

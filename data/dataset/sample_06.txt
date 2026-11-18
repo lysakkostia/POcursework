@@ -1,0 +1,1 @@
+Lock-free data structures rely on atomic CPU primitives like Compare-And-Swap (CAS) to guarantee system-wide progress without blocking threads via operating system mutexes.

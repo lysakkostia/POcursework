@@ -1,0 +1,1 @@
+A thread pool maintains a fixed number of pre-allocated worker threads waiting on a thread-safe task queue. Using a thread pool avoids the overhead of creating and destroying OS threads for every incoming request.

@@ -1,0 +1,1 @@
+Docker Compose orchestrates multi-container applications using declarative YAML configuration, isolating services such as the C++ search backend and Ollama LLM inside a dedicated bridge network.

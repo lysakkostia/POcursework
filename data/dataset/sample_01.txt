@@ -1,0 +1,1 @@
+Multithreading allows a single process to execute multiple threads concurrently, sharing the same virtual address space while maintaining separate stack memory and CPU registers for each execution flow.

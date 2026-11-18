@@ -1,0 +1,1 @@
+WebSocket is a full-duplex communication protocol over a single persistent TCP connection, enabling low-latency server-to-client streaming of multi-stage search pipelines.

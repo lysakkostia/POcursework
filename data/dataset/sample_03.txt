@@ -1,0 +1,1 @@
+Race conditions occur when two or more threads access shared mutable memory concurrently without proper synchronization and at least one thread performs a write operation.
