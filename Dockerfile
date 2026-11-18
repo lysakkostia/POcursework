@@ -1,4 +1,4 @@
-
+# Build stage (Debian Bookworm)
 FROM debian:bookworm-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,8 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 COPY src/ /build/src/
 
-RUN g++ -std=c++20 -O3 -pthread src/main.cpp -o search_server
+RUN g++ -std=c++20 -O3 -pthread src/main.cpp -o search_server && \
+    g++ -std=c++20 -O3 -pthread src/cli.cpp -o search
 
+# Runtime stage (Matching Debian Bookworm)
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -23,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY --from=builder /build/search_server /app/search_server
+COPY --from=builder /build/search /app/search
 COPY static/ /app/static/
 
 EXPOSE 8080

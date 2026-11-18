@@ -8,7 +8,25 @@ services:
       - ./ollama_models:/root/.ollama
     networks:
       - search-network
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
     restart: unless-stopped
+
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: search-ollama-init
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    entrypoint: ["/bin/sh", "-c", "ollama pull llama3.2:1b"]
+    networks:
+      - search-network
+    restart: "no"
 
   search-engine:
     build:
@@ -20,12 +38,14 @@ services:
     environment:
       - PORT=8080
       - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=llama3.2:1b
       - DATASET_PATH=/data/dataset
     volumes:
       - ./data/dataset:/data/dataset:ro
       - ./static:/app/static:ro
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     networks:
       - search-network
     restart: unless-stopped
