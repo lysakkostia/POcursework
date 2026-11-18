@@ -2,11 +2,11 @@
 *.exe
 *.o
 *.obj
-search_server
-search
-build/
-bin/
-tests_bin/
+/search_server
+/search
+/build/
+/bin/
+/tests_bin/
 
 # IDE files
 .vscode/
