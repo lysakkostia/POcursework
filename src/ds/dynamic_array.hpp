@@ -106,6 +106,9 @@ public:
     }
 
     void clear() {
+        for (size_t i = 0; i < size_; ++i) {
+            data_[i] = T{};
+        }
         size_ = 0;
     }
 

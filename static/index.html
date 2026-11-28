@@ -248,7 +248,7 @@
             <div class="row">
                 <label style="font-size: 13px; font-weight: 500;">Кількість потоків (Threads):</label>
                 <input type="number" id="threadsInput" value="4" min="1" max="64" style="max-width: 80px;">
-                <button onclick="startIndexing()">Побудувати індекс</button>
+                <button id="indexBtn" onclick="startIndexing(this)">Побудувати індекс</button>
             </div>
             <div class="stats-grid">
                 <div class="stat-box">
@@ -336,12 +336,14 @@
             } catch (err) {}
         }
 
+        let activeWs = null;
+
         // Build index
-        async function startIndexing() {
+        async function startIndexing(btn) {
             const threads = parseInt(document.getElementById('threadsInput').value) || 4;
-            const btn = event.target;
-            btn.innerText = 'Індексація...';
-            btn.disabled = true;
+            const targetBtn = btn || document.getElementById('indexBtn');
+            targetBtn.innerText = 'Індексація...';
+            targetBtn.disabled = true;
 
             try {
                 const res = await fetch('/api/index', {
@@ -355,8 +357,8 @@
             } catch (err) {
                 alert('Помилка при індексації: ' + err.message);
             } finally {
-                btn.innerText = 'Побудувати індекс';
-                btn.disabled = false;
+                targetBtn.innerText = 'Побудувати індекс';
+                targetBtn.disabled = false;
             }
         }
 
@@ -425,18 +427,26 @@
             }
 
             // Live WebSocket /ws/search pipeline
+            if (activeWs) {
+                activeWs.close();
+                activeWs = null;
+            }
+
             stageExpansion.className = 'stage-pill active';
             stageSearch.className = 'stage-pill';
             stageDone.className = 'stage-pill';
 
             const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
             const ws = new WebSocket(`${wsProto}//${location.host}/ws/search`);
+            activeWs = ws;
 
             ws.onopen = () => {
+                if (activeWs !== ws) return;
                 ws.send(JSON.stringify({query}));
             };
 
             ws.onmessage = (event) => {
+                if (activeWs !== ws) return;
                 const msg = JSON.parse(event.data);
                 if (msg.stage === 'query_expansion') {
                     stageExpansion.className = 'stage-pill done';
@@ -451,14 +461,18 @@
                     renderSearchResults(msg.data?.results, msg.data?.time_ms ?? 0);
                 } else if (msg.stage === 'done') {
                     stageDone.className = 'stage-pill done';
+                    activeWs = null;
                     ws.close();
                 } else if (msg.stage === 'error') {
                     resultsList.innerHTML = `<div style="color: #dc2626; padding: 14px;">Помилка: ${escapeHtml(msg.data?.message)}</div>`;
+                    activeWs = null;
                     ws.close();
                 }
             };
 
             ws.onerror = () => {
+                if (activeWs !== ws) return;
+                activeWs = null;
                 resultsList.innerHTML = '<div style="color: #dc2626; padding: 14px;">Помилка WebSocket з\'єднання.</div>';
             };
         }

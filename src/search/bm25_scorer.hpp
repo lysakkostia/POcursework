@@ -105,10 +105,10 @@ public:
 
             for (size_t p = 0; p < postings.size(); ++p) {
                 const idx::Posting& posting = postings[p];
-                idx::DocumentRecord doc;
-                if (!index.getDocument(posting.docId, doc)) continue;
+                size_t totalWords = 0;
+                if (!index.getDocumentWordCount(posting.docId, totalWords)) continue;
 
-                double docLen = static_cast<double>(doc.totalWords);
+                double docLen = static_cast<double>(totalWords);
                 double tf = static_cast<double>(posting.termFreq);
                 double termScore = idf * (tf * (k1 + 1.0)) /
                                    (tf + k1 * (1.0 - b + b * (docLen / avgDocLength)));

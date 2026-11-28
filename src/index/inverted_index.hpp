@@ -178,6 +178,15 @@ public:
         return false;
     }
 
+    bool getDocumentWordCount(uint32_t docId, size_t& outWords) const {
+        concurrency::SharedLockGuard lock(docRegistryLock_);
+        if (docId < documents_.size()) {
+            outWords = documents_[docId].totalWords;
+            return true;
+        }
+        return false;
+    }
+
     size_t getDocumentCount() const {
         concurrency::SharedLockGuard lock(docRegistryLock_);
         return documents_.size();

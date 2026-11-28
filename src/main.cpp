@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -63,7 +64,12 @@ std::string getEnvOrDefault(const char* key, const std::string& fallback) {
 } // namespace
 
 int main() {
-    const int port = std::stoi(getEnvOrDefault("PORT", "8080"));
+    int port = 8080;
+    try {
+        port = std::stoi(getEnvOrDefault("PORT", "8080"));
+    } catch (...) {
+        port = 8080;
+    }
     const std::string ollamaHost = getEnvOrDefault("OLLAMA_HOST", "http://ollama:11434");
     const std::string ollamaModel = getEnvOrDefault("OLLAMA_MODEL", "llama3.2:1b");
     const std::string datasetPath = getEnvOrDefault("DATASET_PATH", "./data/dataset");
@@ -72,6 +78,7 @@ int main() {
     concurrency::ThreadPool threadPool(4);
     llm::OllamaClient ollama(ollamaHost, ollamaModel);
 
+    std::mutex indexBuildMutex;
     std::atomic<size_t> lastBuildTimeMs{0};
     std::atomic<size_t> lastThreadsUsed{4};
 
@@ -109,7 +116,7 @@ int main() {
                 auto parsed = json::parse(req.body);
                 if (parsed.contains("threads") && parsed["threads"].is_number_integer()) {
                     long long val = parsed["threads"].get<long long>();
-                    threads = (val > 0) ? static_cast<size_t>(val) : 1;
+                    threads = static_cast<size_t>(std::clamp<long long>(val, 1, 128));
                 }
             }
         } catch (...) {
@@ -118,6 +125,7 @@ int main() {
             return;
         }
 
+        std::lock_guard<std::mutex> buildLock(indexBuildMutex);
         lastThreadsUsed.store(threads);
         auto startTime = std::chrono::high_resolution_clock::now();
 

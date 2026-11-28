@@ -9,7 +9,6 @@
 
 #include <iostream>
 #include <string>
-#include <vector>
 
 using json = nlohmann::json;
 
@@ -66,8 +65,13 @@ int runRestSearch(const std::string& host, int port, const std::string& query, c
         return 1;
     }
 
-    auto parsed = json::parse(res->body);
-    printResults(parsed.value("results", json::array()), parsed.value("time_ms", 0LL));
+    try {
+        auto parsed = json::parse(res->body);
+        printResults(parsed.value("results", json::array()), parsed.value("time_ms", 0LL));
+    } catch (const std::exception& e) {
+        std::cerr << "Error: Failed to parse server JSON response: " << e.what() << "\n";
+        return 1;
+    }
     return 0;
 }
 
@@ -108,7 +112,14 @@ int runWebSocketSearch(const std::string& host, int port, const std::string& que
             return 1;
         }
 
-        auto parsed = json::parse(msg);
+        json parsed;
+        try {
+            parsed = json::parse(msg);
+        } catch (const std::exception& e) {
+            std::cerr << "Error: Failed to parse WebSocket JSON frame: " << e.what() << "\n";
+            ws.close();
+            return 1;
+        }
         std::string stage = parsed.value("stage", "");
 
         if (stage == "query_expansion") {
@@ -189,7 +200,15 @@ int main(int argc, char** argv) {
     size_t colonPos = hostPort.find(':');
     if (colonPos != std::string::npos) {
         host = hostPort.substr(0, colonPos);
-        port = std::stoi(hostPort.substr(colonPos + 1));
+        try {
+            port = std::stoi(hostPort.substr(colonPos + 1));
+            if (port <= 0 || port > 65535) {
+                throw std::out_of_range("port out of range");
+            }
+        } catch (...) {
+            std::cerr << "Error: Invalid port in --host: " << hostPort << "\n";
+            return 1;
+        }
     }
 
     if (useRest) {
