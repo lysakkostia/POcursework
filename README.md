@@ -288,6 +288,22 @@ docker compose exec search-engine ./search "parallel computing" --rest --mode ke
 
 ---
 
+## Запуск модульних тестів (Unit Tests)
+
+У каталозі `tests/` реалізовано набір модульних і стрес-тестів для всіх основних компонентів системи (`DynamicArray`, `LinkedQueue`, `HashTable`, `ConcurrentQueue`, `ReadWriteLock`, `ThreadPool`, `TextTokenizer`, `IndexShard`, `ThreadSafeInvertedIndex`, `BM25Scorer`, `OllamaClient` з локальним mock-сервером):
+
+**Windows (PowerShell + MSYS2/MinGW g++):**
+```powershell
+.\tests\run_tests.ps1
+```
+
+**Linux / macOS / Docker:**
+```bash
+bash ./tests/run_tests.sh
+```
+
+---
+
 ## Структура проєкту
 
 ```text
@@ -311,6 +327,13 @@ POcursework/
 ├── static/
 │   └── index.html            # Web UI з live-візуалізацією етапів WebSocket
 └── tests/
-    ├── test_ds.cpp           # Модульні тести власних структур даних
-    └── test_index.cpp        # Стрес-тести паралельної індексації та BM25
+    ├── test_framework.hpp    # Легкий заголовок модульного тестування (ASSERT_* / TestRunner)
+    ├── test_ds.cpp           # Модульні тести DynamicArray, LinkedQueue, HashTable, CustomHasher
+    ├── test_concurrency.cpp  # Модульні та стрес-тести ThreadPool, ConcurrentQueue, ReadWriteLock
+    ├── test_tokenizer.cpp    # Модульні тести TextTokenizer (токенізація, частоти, байтові зміщення)
+    ├── test_index.cpp        # Модульні та конкурентні тести IndexShard і ThreadSafeInvertedIndex
+    ├── test_bm25.cpp         # Модульні тести формули Okapi BM25, ранжування та екстракції сніппетів
+    ├── test_ollama.cpp       # Модульні тести OllamaClient з локальним mock HTTP-сервером
+    ├── run_tests.ps1         # Скрипт збірки та запуску всіх тестів (Windows PowerShell)
+    └── run_tests.sh          # Скрипт збірки та запуску всіх тестів (Linux / macOS)
 ```
